@@ -1,0 +1,17 @@
+# Blueprint для Render (https://render.com/docs/blueprint-spec).
+# Создание: Render → New → Blueprint → подключить GitHub-репозиторий sanustrt2-source/miniapp.
+# Render сам попросит ввести секретные переменные (они не хранятся в репозитории).
+services:
+  - type: web
+    name: turbo-runner-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    envVars:
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: BOT_TOKEN
+        sync: false

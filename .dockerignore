@@ -1,0 +1,14 @@
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+roblox-forge
+__pycache__
+*.pyc
+*.log
+start-server.bat
+supabase
+README.md
+Dockerfile
+.dockerignore

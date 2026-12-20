@@ -71,12 +71,37 @@
    - при необходимости `HOST` и `PORT`.
 2. В Supabase → SQL Editor выполните `supabase/tap_scores.sql` (создаёт таблицу, индекс, функцию `submit_tap_score` и включает RLS).
 3. Запустите `python server.py`. Сервер сам подхватит `.env`.
-4. Для запуска в Telegram опубликуйте сервер по HTTPS-адресу и укажите его как Web App URL в @BotFather (кнопка меню бота). Игра получает данные игрока из `#tgWebAppData=...` и официального скрипта Telegram.
+4. Для запуска в Telegram опубликуйте сервер по HTTPS-адресу и укажите его как Web App URL в @BotFather (кнопка меню бота). Можно указать и ссылку GitHub Pages, если бэкенд развёрнут отдельно (см. ниже). Игра получает данные игрока из `#tgWebAppData=...` и официального скрипта Telegram.
 
 API сервера (только для игры):
 
 - `GET /api/leaderboard` — топ-10 без `telegram_id`; при переданном `X-Telegram-Init-Data` помечает свою строку `is_me`.
 - `POST /api/score` — тело `{ initData, name, score, distance, coins }`; проверяет подпись `initData`, сохраняет лучший результат через `submit_tap_score` и возвращает обновлённую таблицу и место игрока.
+
+### Ссылка GitHub Pages и бэкенд
+
+GitHub Pages раздаёт только статику (`index.html`, `game.js`, `vendor/three.min.js`) — Python-сервер там не запускается. Поэтому:
+
+- игру в Telegram можно открывать по ссылке GitHub Pages (`https://sanustrt2-source.github.io/miniapp/`), но без бэкенда таблица лидеров будет локальной;
+- `server.py` разворачивается отдельно на HTTPS-хостинге (Render, Timeweb Cloud, VPS с Docker) и получает публичный адрес вида `https://turbo-runner-api.onrender.com`;
+- в `game.js` в константе `CLOUD_API` укажите этот адрес (без `/` в конце) и запушьте изменения — GitHub Pages обновится автоматически; после этого игра по ссылке GitHub Pages работает с общим рейтингом.
+
+Деплой на Render:
+
+1. Зарегистрируйтесь на render.com и подключите GitHub-аккаунт с репозиторием `sanustrt2-source/miniapp`.
+2. New → Blueprint → выберите репозиторий: Render прочитает `render.yaml` и создаст сервис `turbo-runner-api` (Docker, health-check `/healthz`).
+3. Введите значения переменных (они не коммитятся): `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `BOT_TOKEN`.
+4. После деплоя проверьте `https://<адрес-сервиса>/healthz` → `{"ok": true, ...}`. Этот адрес укажите в `CLOUD_API` в `game.js`.
+
+Деплой на свой сервер (Docker):
+
+```bash
+docker build -t turbo-runner .
+docker run -d --name turbo-runner --restart unless-stopped \
+  --env-file .env -e HOST=0.0.0.0 -p 8080:8080 turbo-runner
+```
+
+Наружу опубликуйте через HTTPS (reverse proxy Caddy/Nginx); адрес прокси укажите в `CLOUD_API` и как Web App URL в @BotFather.
 
 Безопасность:
 

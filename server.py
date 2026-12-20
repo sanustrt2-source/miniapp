@@ -378,6 +378,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         route = urllib.parse.urlsplit(self.path).path
+        if route == "/healthz":
+            self._send_json(200, {"ok": True, "service": "turbo-runner"})
+            return
         if self.path.startswith("/api/"):
             try:
                 if route == "/api/leaderboard":
@@ -402,6 +405,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         route = urllib.parse.urlsplit(self.path).path
+        if route == "/healthz":
+            self._send_json(200, {"ok": True, "service": "turbo-runner"})
+            return
         if route == "/favicon.ico":
             self._send_bytes(204, b"", "image/x-icon")
             return
