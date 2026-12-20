@@ -22,15 +22,71 @@
   const fmt = (n) => Math.round(n).toLocaleString('ru-RU');
 
   /* ---------- persistent state ---------- */
+  const LB_KEY = 'turboRunnerLeaderboard';
+  const NAME_KEY = 'turboRunnerPlayer';
+  const MAX_LEADERS = 10;
+  const DEFAULT_NAME = 'БЕГУН';
+
+  function normalizeName(value) {
+    let s = String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
+    if (s.length > 14) s = s.slice(0, 14).trim();
+    return s;
+  }
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function sanitizeLeaderboard(raw) {
+    if (!Array.isArray(raw)) return [];
+    const list = [];
+    for (let i = 0; i < raw.length; i++) {
+      const e = raw[i];
+      if (!e || typeof e !== 'object') continue;
+      const score = Math.floor(Number(e.score));
+      if (!isFinite(score) || score <= 0) continue;
+      const dist = Number(e.distance);
+      list.push({
+        name: normalizeName(e.name) || DEFAULT_NAME,
+        score: score,
+        distance: e.distance != null && isFinite(dist) ? Math.max(0, dist) : null
+      });
+    }
+    list.sort(function (a, b) { return b.score - a.score; });
+    return list.slice(0, MAX_LEADERS);
+  }
+
+  function saveLeaderboard() {
+    try { localStorage.setItem(LB_KEY, JSON.stringify(leaderboard)); } catch (e) { /* ignore */ }
+  }
+  function savePlayerName() {
+    try { localStorage.setItem(NAME_KEY, playerName); } catch (e) { /* ignore */ }
+  }
+
   let storedBest = 0;
   let storedMuted = false;
+  let playerName = DEFAULT_NAME;
+  let leaderboard = [];
   try {
     storedBest = Number(localStorage.getItem('turboRunnerBest') || 0) || 0;
     storedMuted = localStorage.getItem('turboRunnerMuted') === '1';
+    const savedName = normalizeName(localStorage.getItem(NAME_KEY));
+    if (savedName) playerName = savedName;
+    try {
+      leaderboard = sanitizeLeaderboard(JSON.parse(localStorage.getItem(LB_KEY) || '[]'));
+    } catch (e) { leaderboard = []; }
   } catch (e) { /* storage may be blocked */ }
+  if (!leaderboard.length && storedBest > 0) {
+    // переносим старый рекорд в таблицу лидеров
+    leaderboard.push({ name: 'ЧЕМПИОН', score: Math.floor(storedBest), distance: null });
+  }
+  if (leaderboard.length && leaderboard[0].score > storedBest) {
+    storedBest = leaderboard[0].score;
+    try { localStorage.setItem('turboRunnerBest', String(storedBest)); } catch (e) { /* ignore */ }
+  }
 
   const G = {
-    mode: 'menu',        // menu | playing | paused | dying | over
+    mode: 'menu',        // menu | playing | paused | dying | over | leaders
     speed: BASE_SPEED,
     distance: 0,
     coins: 0,
@@ -48,6 +104,9 @@
     dyingTimer: 0,
     nextSpawn: 30,
     newRecord: false,
+    lastScore: 0,
+    lastEntryIdx: -1,
+    leadersFrom: 'menu',
     hudTimer: 0
   };
 
@@ -1141,7 +1200,7 @@
     requestAnimationFrame(loop);
     const dt = Math.min(clock.getDelta(), 0.05);
     const t = clock.elapsedTime;
-    if (G.mode !== 'paused') update(dt, t);
+    if (G.mode !== 'paused' && G.mode !== 'leaders') update(dt, t);
     renderer.render(scene, camera);
   }
 
@@ -1172,6 +1231,8 @@
     G.dyingTimer = 0;
     G.nextSpawn = 26;
     G.newRecord = false;
+    G.lastScore = 0;
+    G.lastEntryIdx = -1;
 
     if (player) {
       player.position.set(0, 0, 0);
@@ -1215,6 +1276,8 @@
         '<p class="tagline">Несёшься по закатному городу: меняй полосу, прыгай через ящики, ' +
           'скользи под лазерами и собирай монеты.</p>' +
         '<button class="btn" data-action="start">ИГРАТЬ</button>' +
+        '<button class="btn ghost btn-gold" data-action="leaders">🏆 ТАБЛИЦА ЛИДЕРОВ' +
+          (leaderboard.length ? ' · ' + leaderboard.length : '') + '</button>' +
         '<div class="keys">' +
           '<span><kbd>←</kbd><kbd>→</kbd> полоса</span>' +
           '<span><kbd>↑</kbd> <kbd>Space</kbd> прыжок</span>' +
@@ -1243,9 +1306,92 @@
     );
   }
 
-  function showGameOverScreen(score) {
+  /* ---------- leaderboard ---------- */
+  function addLeaderboardEntry(entry) {
+    if (!(entry.score > 0)) return -1;
+    // в таблицу попадают только результаты выше худшего из топ-10
+    if (leaderboard.length >= MAX_LEADERS && entry.score <= leaderboard[leaderboard.length - 1].score) return -1;
+    leaderboard.push(entry);
+    leaderboard.sort(function (a, b) { return b.score - a.score; });
+    if (leaderboard.length > MAX_LEADERS) leaderboard.length = MAX_LEADERS;
+    saveLeaderboard();
+    return leaderboard.indexOf(entry);
+  }
+
+  function leaderboardTableHtml(highlightIdx) {
+    if (!leaderboard.length) {
+      return '<div class="lb-empty">Пока пусто — стань первым лидером!</div>';
+    }
+    let rows = '';
+    for (let i = 0; i < leaderboard.length; i++) {
+      const e = leaderboard[i];
+      const cls = ['lb-row'];
+      if (i < 3) cls.push('top' + (i + 1));
+      if (i === highlightIdx) cls.push('is-new');
+      rows +=
+        '<tr class="' + cls.join(' ') + '">' +
+          '<td class="lb-rank">' + (i + 1) + '</td>' +
+          '<td class="lb-name"' + (i === highlightIdx ? ' id="lbNewName"' : '') + '>' + escapeHtml(e.name) + '</td>' +
+          '<td class="lb-score">' + fmt(e.score) + '</td>' +
+          '<td class="lb-dist">' + (e.distance == null ? '—' : fmt(e.distance) + ' м') + '</td>' +
+        '</tr>';
+    }
+    return '<div class="lb-scroll"><table class="lb-table">' +
+      '<thead><tr><th>#</th><th>Игрок</th><th>Счёт</th><th>Дист.</th></tr></thead>' +
+      '<tbody>' + rows + '</tbody></table></div>';
+  }
+
+  function showLeaderboardScreen() {
     setOverlay(
-      '<div class="panel">' +
+      '<div class="panel" style="max-width:480px">' +
+        '<div class="eyebrow">ЛУЧШИЕ ЗАЕЗДЫ</div>' +
+        '<h2 class="over-title">ТАБЛИЦА ЛИДЕРОВ</h2>' +
+        '<p class="lb-sub">Топ-' + MAX_LEADERS + ' результатов. Чем больше очков — тем выше место. ' +
+          'Таблица хранится в этом браузере.</p>' +
+        '<div class="lb-block">' + leaderboardTableHtml(-1) + '</div>' +
+        '<button class="btn ghost" data-action="leadersBack">НАЗАД</button>' +
+      '</div>'
+    );
+  }
+
+  function openLeaderboard() {
+    if (G.mode !== 'menu' && G.mode !== 'over') return;
+    G.leadersFrom = G.mode;
+    G.mode = 'leaders';
+    pauseBtn.hidden = true;
+    showLeaderboardScreen();
+  }
+
+  function closeLeaderboard() {
+    if (G.mode !== 'leaders') return;
+    if (G.leadersFrom === 'over') {
+      G.mode = 'over';
+      showGameOverScreen(G.lastScore);
+    } else {
+      goMenu();
+    }
+  }
+
+  function showGameOverScreen(score) {
+    const idx = G.lastEntryIdx;
+    let lbNote;
+    if (idx >= 0) {
+      lbNote = '<div class="lb-note good">🏆 Ты в таблице лидеров — <b>' + (idx + 1) + '-е место</b></div>';
+    } else if (leaderboard.length >= MAX_LEADERS) {
+      lbNote = '<div class="lb-note">В топ-' + MAX_LEADERS + ' не попал — нужно больше очков!</div>';
+    } else {
+      lbNote = '<div class="lb-note">Набери очки, чтобы попасть в таблицу лидеров.</div>';
+    }
+    const nameField = idx >= 0
+      ? '<div class="name-field">' +
+          '<label for="leaderNameInput">ИМЯ В ТАБЛИЦЕ ЛИДЕРОВ</label>' +
+          '<input id="leaderNameInput" class="name-input" type="text" maxlength="14" ' +
+            'autocomplete="off" autocapitalize="words" spellcheck="false" enterkeyhint="done" ' +
+            'value="' + escapeHtml(leaderboard[idx].name) + '">' +
+        '</div>'
+      : '';
+    setOverlay(
+      '<div class="panel" style="max-width:560px">' +
         '<div class="eyebrow">ЗАЕЗД ОКОНЧЕН</div>' +
         '<h2 class="over-title">СТОЛКНОВЕНИЕ</h2>' +
         (G.newRecord ? '<div class="record">🏆 НОВЫЙ РЕКОРД</div>' : '') +
@@ -1255,10 +1401,23 @@
           '<div><span>МОНЕТЫ</span><b>' + G.coins + '</b></div>' +
           '<div><span>РЕКОРД</span><b>' + fmt(G.best) + '</b></div>' +
         '</div>' +
+        nameField +
+        '<div class="lb-head">ТАБЛИЦА ЛИДЕРОВ</div>' +
+        lbNote +
+        '<div class="lb-block">' + leaderboardTableHtml(idx) + '</div>' +
         '<button class="btn" data-action="restart">ЕЩЁ РАЗ</button>' +
         '<button class="btn ghost" data-action="menu">В МЕНЮ</button>' +
       '</div>'
     );
+    // прокручиваем таблицу к новой строке, если она ниже видимой области
+    const scroll = overlay.querySelector('.lb-scroll');
+    const row = overlay.querySelector('.lb-row.is-new');
+    if (scroll && row) {
+      const sr = scroll.getBoundingClientRect();
+      const rr = row.getBoundingClientRect();
+      if (rr.bottom > sr.bottom) scroll.scrollTop += rr.bottom - sr.bottom + 6;
+      else if (rr.top < sr.top + 32) scroll.scrollTop -= sr.top + 32 - rr.top;
+    }
   }
 
   /* ---------- hint ---------- */
@@ -1328,11 +1487,17 @@
     if (G.mode !== 'dying') return;
     G.mode = 'over';
     const score = getScore();
+    G.lastScore = score;
+    G.newRecord = score > G.best;
     if (score > G.best) {
       G.best = score;
-      G.newRecord = true;
       try { localStorage.setItem('turboRunnerBest', String(G.best)); } catch (e) { /* ignore */ }
     }
+    G.lastEntryIdx = addLeaderboardEntry({
+      name: playerName || DEFAULT_NAME,
+      score: score,
+      distance: Math.round(G.distance)
+    });
     updateHud();
     hud.classList.add('hidden');
     pauseBtn.hidden = true;
@@ -1364,8 +1529,21 @@
     };
 
     window.addEventListener('keydown', function (e) {
+      const target = e.target;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+        // не перехватываем ввод имени в поле таблицы лидеров
+        if (e.code === 'Enter' || e.code === 'Escape') {
+          e.preventDefault();
+          target.blur();
+        }
+        return;
+      }
       if (e.code === 'Escape' || e.code === 'KeyP') {
         e.preventDefault();
+        if (G.mode === 'leaders') {
+          if (e.code === 'Escape') closeLeaderboard();
+          return;
+        }
         togglePause();
         return;
       }
@@ -1440,6 +1618,20 @@
       if (G.mode === 'playing') pauseGame();
     });
 
+    overlay.addEventListener('input', function (e) {
+      const input = e.target;
+      if (!input || input.id !== 'leaderNameInput') return;
+      const entry = leaderboard[G.lastEntryIdx];
+      if (!entry) return;
+      const name = normalizeName(input.value) || DEFAULT_NAME;
+      entry.name = name;
+      playerName = name;
+      saveLeaderboard();
+      savePlayerName();
+      const cell = document.getElementById('lbNewName');
+      if (cell) cell.textContent = name;
+    });
+
     document.addEventListener('click', function (e) {
       const btn = e.target.closest('[data-action]');
       if (!btn) return;
@@ -1451,6 +1643,8 @@
       else if (action === 'resume') resumeGame();
       else if (action === 'pause') togglePause();
       else if (action === 'mute') toggleMute();
+      else if (action === 'leaders') openLeaderboard();
+      else if (action === 'leadersBack') closeLeaderboard();
     });
   }
 
