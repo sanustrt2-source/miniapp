@@ -27,6 +27,11 @@
   const MAX_LEADERS = 10;
   const DEFAULT_NAME = 'БЕГУН';
 
+  // Облачный рейтинг (server.py). Пусто — API на том же адресе, откуда открыта игра.
+  // Если сервер на другом домене, укажите его URL, например 'https://bot.example.com'.
+  const CLOUD_API = '';
+  const CLOUD_TIMEOUT_MS = 6500;
+
   function normalizeName(value) {
     let s = String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
     if (s.length > 14) s = s.slice(0, 14).trim();
@@ -66,12 +71,16 @@
   let storedBest = 0;
   let storedMuted = false;
   let playerName = DEFAULT_NAME;
+  let hasCustomName = false;
   let leaderboard = [];
   try {
     storedBest = Number(localStorage.getItem('turboRunnerBest') || 0) || 0;
     storedMuted = localStorage.getItem('turboRunnerMuted') === '1';
     const savedName = normalizeName(localStorage.getItem(NAME_KEY));
-    if (savedName) playerName = savedName;
+    if (savedName) {
+      playerName = savedName;
+      hasCustomName = true;
+    }
     try {
       leaderboard = sanitizeLeaderboard(JSON.parse(localStorage.getItem(LB_KEY) || '[]'));
     } catch (e) { leaderboard = []; }
@@ -84,6 +93,23 @@
     storedBest = leaderboard[0].score;
     try { localStorage.setItem('turboRunnerBest', String(storedBest)); } catch (e) { /* ignore */ }
   }
+
+  // Контекст Telegram и состояние облачного рейтинга.
+  // Функции readTelegramContext/cloudApiBase объявлены ниже и поднимаются движком.
+  let tgContext = readTelegramContext();
+  if (!hasCustomName && tgContext.name) playerName = tgContext.name;
+
+  const cloud = {
+    base: cloudApiBase(),
+    status: cloudApiBase() === null ? 'disabled' : 'idle', // idle | loading | ready | error | disabled
+    board: [],
+    token: 0,
+    run: { id: 0, state: 'idle', inTop: false, rank: 0, error: '' }
+  };
+  let nameDirty = false;
+  let nameSyncTimer = null;
+  let nameSyncSeq = 0;
+  let nameSyncPayload = null;
 
   const G = {
     mode: 'menu',        // menu | playing | paused | dying | over | leaders
@@ -368,6 +394,8 @@
     buildPools();
     setupInput();
     updateMuteButtons();
+    initTelegram();
+    refreshCloudLeaderboard();
 
     clock = new THREE.Clock();
     updateHud();
@@ -1277,7 +1305,7 @@
           'скользи под лазерами и собирай монеты.</p>' +
         '<button class="btn" data-action="start">ИГРАТЬ</button>' +
         '<button class="btn ghost btn-gold" data-action="leaders">🏆 ТАБЛИЦА ЛИДЕРОВ' +
-          (leaderboard.length ? ' · ' + leaderboard.length : '') + '</button>' +
+          (function () { const n = activeBoard().length; return n ? ' · ' + n : ''; })() + '</button>' +
         '<div class="keys">' +
           '<span><kbd>←</kbd><kbd>→</kbd> полоса</span>' +
           '<span><kbd>↑</kbd> <kbd>Space</kbd> прыжок</span>' +
@@ -1306,6 +1334,358 @@
     );
   }
 
+  /* ---------- cloud leaderboard (server.py + Supabase) ---------- */
+  function cloudApiBase() {
+    if (CLOUD_API) return CLOUD_API.replace(/\/+$/, '');
+    if (location.protocol === 'http:' || location.protocol === 'https:') return '';
+    return null; // file:// — облако недоступно, работает локальная таблица
+  }
+
+  function readTelegramContext() {
+    let initData = '';
+    let user = null;
+    // 1) Telegram передаёт подписанные данные в hash: #tgWebAppData=...
+    try {
+      const hash = new URLSearchParams(location.hash.replace(/^#/, ''));
+      initData = hash.get('tgWebAppData') || '';
+    } catch (e) { /* ignore */ }
+    // 2) если официальный SDK уже загружен, берём данные и из него
+    let sdk = null;
+    try { sdk = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null; } catch (e) { sdk = null; }
+    if (sdk) {
+      if (!initData && sdk.initData) initData = sdk.initData;
+      if (sdk.initDataUnsafe && sdk.initDataUnsafe.user) user = sdk.initDataUnsafe.user;
+    }
+    if (initData) {
+      try {
+        const parsed = JSON.parse(new URLSearchParams(initData).get('user') || 'null');
+        if (parsed && typeof parsed === 'object') user = parsed;
+      } catch (e) { /* ignore */ }
+    }
+    let id = null;
+    if (user && user.id != null) {
+      const n = Number(user.id);
+      if (isFinite(n) && n > 0 && Math.floor(n) === n && n <= 9007199254740991) id = n;
+    }
+    let name = '';
+    if (user) {
+      name = normalizeName([user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || '');
+    }
+    return { id: id, name: name, initData: initData || '' };
+  }
+
+  function refreshTelegramIdentity() {
+    const next = readTelegramContext();
+    const changed = next.id !== tgContext.id || next.initData !== tgContext.initData;
+    if (next.id || next.name || next.initData) tgContext = next;
+    if (!hasCustomName && tgContext.name) playerName = tgContext.name;
+    if (changed && cloud.base !== null) refreshCloudLeaderboard();
+  }
+
+  function initTelegram() {
+    let sdk = null;
+    try { sdk = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null; } catch (e) { sdk = null; }
+    if (sdk) {
+      try { sdk.ready(); sdk.expand(); } catch (e) { /* ignore */ }
+      refreshTelegramIdentity();
+      return;
+    }
+    let inTelegram = false;
+    try {
+      inTelegram = /(?:^|[#&])tgWebAppData=/.test(location.hash) ||
+        /(?:^|[#&])tgWebAppPlatform=/.test(location.hash) ||
+        !!window.TelegramWebviewProxy;
+    } catch (e) { /* ignore */ }
+    if (!inTelegram) return;
+    // Официальный SDK нужен для ready()/expand() и актуального initData.
+    // Если он не загрузился (нет сети), данных из hash достаточно для игры.
+    const script = document.createElement('script');
+    script.src = 'https://telegram.org/js/telegram-web-app.js';
+    script.onload = function () {
+      try {
+        const tg = window.Telegram && window.Telegram.WebApp;
+        if (tg) { tg.ready(); tg.expand(); }
+      } catch (e) { /* ignore */ }
+      refreshTelegramIdentity();
+    };
+    script.onerror = function () { /* ignore */ };
+    document.head.appendChild(script);
+  }
+
+  function cloudRequest(path, options) {
+    if (cloud.base === null) return Promise.reject(new Error('Облачный рейтинг не подключён'));
+    const opts = Object.assign({}, options || {});
+    opts.headers = Object.assign({ 'Accept': 'application/json' }, opts.headers || {});
+    if (tgContext.initData) opts.headers['X-Telegram-Init-Data'] = tgContext.initData;
+    let timer = null;
+    if (typeof AbortController !== 'undefined') {
+      const controller = new AbortController();
+      opts.signal = controller.signal;
+      timer = setTimeout(function () {
+        try { controller.abort(); } catch (e) { /* ignore */ }
+      }, CLOUD_TIMEOUT_MS);
+    }
+    return fetch(cloud.base + path, opts).then(function (res) {
+      return res.text().then(function (text) {
+        let data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+        if (!res.ok) {
+          const msg = data && typeof data.error === 'string'
+            ? data.error
+            : 'Сервис рейтинга ответил ошибкой ' + res.status;
+          const err = new Error(msg);
+          err.httpStatus = res.status;
+          throw err;
+        }
+        if (!data || typeof data !== 'object') throw new Error('Сервис рейтинга вернул некорректный ответ');
+        return data;
+      });
+    }).then(function (data) {
+      if (timer) clearTimeout(timer);
+      return data;
+    }, function (err) {
+      if (timer) clearTimeout(timer);
+      if (err && err.name === 'AbortError') throw new Error('Сервер рейтинга не отвечает');
+      if (err && err.httpStatus) throw err;
+      throw new Error('Нет связи с сервером рейтинга');
+    });
+  }
+
+  function cleanCloudName(value) {
+    return String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, 64);
+  }
+
+  function sanitizeCloudRows(raw) {
+    if (!Array.isArray(raw)) return [];
+    const rows = [];
+    for (let i = 0; i < raw.length && rows.length < MAX_LEADERS; i++) {
+      const e = raw[i];
+      if (!e || typeof e !== 'object') continue;
+      const score = Math.floor(Number(e.score));
+      if (!isFinite(score) || score <= 0) continue;
+      const dist = Number(e.distance);
+      rows.push({
+        name: cleanCloudName(e.name) || 'Игрок',
+        score: score,
+        distance: e.distance != null && isFinite(dist) ? Math.max(0, Math.round(dist)) : null,
+        isMe: !!e.is_me
+      });
+    }
+    return rows;
+  }
+
+  function applyCloudBoard(data) {
+    cloud.board = sanitizeCloudRows(data && data.leaderboard);
+    cloud.status = 'ready';
+    cloud.token++;
+  }
+
+  function useCloudBoard() {
+    return cloud.base !== null && cloud.status === 'ready';
+  }
+
+  function activeBoard() {
+    return useCloudBoard() ? cloud.board : leaderboard;
+  }
+
+  function updateMenuLeaderboardButton() {
+    const btn = overlay.querySelector('[data-action="leaders"]');
+    if (!btn) return;
+    const count = activeBoard().length;
+    btn.textContent = '🏆 ТАБЛИЦА ЛИДЕРОВ' + (count ? ' · ' + count : '');
+  }
+
+  function onCloudUpdated() {
+    if (G.mode === 'menu') updateMenuLeaderboardButton();
+    else if (G.mode === 'leaders') showLeaderboardScreen();
+    else if (G.mode === 'over') renderGameOverLeaderboard();
+  }
+
+  function refreshCloudLeaderboard() {
+    if (cloud.base === null) return;
+    const myToken = ++cloud.token;
+    if (cloud.status !== 'ready') cloud.status = 'loading';
+    cloudRequest('/api/leaderboard', { method: 'GET', cache: 'no-store' })
+      .then(function (data) {
+        if (myToken !== cloud.token) return;
+        applyCloudBoard(data);
+        onCloudUpdated();
+      })
+      .catch(function () {
+        if (myToken !== cloud.token) return;
+        cloud.status = 'error';
+        onCloudUpdated();
+      });
+  }
+
+  function submitScoreToCloud(score, distance, coins) {
+    const run = cloud.run;
+    nameDirty = false;
+    nameSyncPayload = null;
+    clearTimeout(nameSyncTimer);
+    run.id++;
+    const runId = run.id;
+    run.state = 'idle';
+    run.inTop = false;
+    run.rank = 0;
+    run.error = '';
+    if (cloud.base === null || score <= 0) {
+      if (G.mode === 'over') renderGameOverLeaderboard();
+      return;
+    }
+    if (!tgContext.id) {
+      run.state = 'guest';
+      if (G.mode === 'over') renderGameOverLeaderboard();
+      return;
+    }
+    run.state = 'sending';
+    if (G.mode === 'over') renderGameOverLeaderboard();
+    cloudRequest('/api/score', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        initData: tgContext.initData || '',
+        name: playerName || DEFAULT_NAME,
+        score: score,
+        distance: distance,
+        coins: coins
+      })
+    }).then(function (data) {
+      if (data && Array.isArray(data.leaderboard)) {
+        applyCloudBoard(data);
+        if (nameDirty) {
+          for (let i = 0; i < cloud.board.length; i++) {
+            if (cloud.board[i].isMe) cloud.board[i].name = playerName || DEFAULT_NAME;
+          }
+        }
+      }
+      if (run.id !== runId) { onCloudUpdated(); return; }
+      run.state = 'ok';
+      run.inTop = !!(data && data.me && data.me.in_top);
+      run.rank = data && data.me && data.me.rank ? data.me.rank : 0;
+      if (G.mode === 'over') renderGameOverLeaderboard();
+      else onCloudUpdated();
+      if (nameDirty) {
+        nameDirty = false;
+        scheduleNameSync({ score: score, distance: distance, coins: coins, runId: runId }, 120);
+      }
+    }).catch(function (err) {
+      if (run.id !== runId) return;
+      nameDirty = false;
+      run.state = 'error';
+      run.error = err && err.message ? err.message : 'сервер рейтинга недоступен';
+      if (G.mode === 'over') renderGameOverLeaderboard();
+    });
+  }
+
+  function scheduleNameSync(payload, delay) {
+    nameSyncPayload = payload;
+    clearTimeout(nameSyncTimer);
+    nameSyncTimer = setTimeout(syncNameToCloud, delay == null ? 550 : delay);
+  }
+
+  function syncNameToCloud() {
+    const payload = nameSyncPayload;
+    if (!payload || cloud.base === null || !tgContext.id) return;
+    const seq = ++nameSyncSeq;
+    cloudRequest('/api/score', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        initData: tgContext.initData || '',
+        name: playerName || DEFAULT_NAME,
+        score: payload.score,
+        distance: payload.distance,
+        coins: payload.coins
+      })
+    }).then(function (data) {
+      if (seq !== nameSyncSeq) return;
+      if (!data || !Array.isArray(data.leaderboard)) return;
+      applyCloudBoard(data);
+      const sameRun = cloud.run.id === payload.runId;
+      if (sameRun && cloud.run.state === 'error') {
+        // первая отправка не прошла, но повтор с именем удался — результат всё равно в облаке
+        cloud.run.state = 'ok';
+        cloud.run.error = '';
+        cloud.run.inTop = !!(data.me && data.me.in_top);
+        cloud.run.rank = data.me && data.me.rank ? data.me.rank : 0;
+      }
+      if (sameRun && G.mode === 'over') renderGameOverLeaderboard();
+      else onCloudUpdated();
+    }).catch(function () { /* имя обновится при следующей записи; игру не тревожим */ });
+  }
+
+  function gameOverUsesCloud() {
+    return useCloudBoard() && cloud.run.state !== 'error' && cloud.run.state !== 'guest';
+  }
+
+  function gameOverNoteHtml(score, cloudMode) {
+    if (cloudMode) {
+      if (cloud.run.state === 'sending') {
+        return '<div class="lb-note">☁️ Отправляем результат в облачный рейтинг…</div>';
+      }
+      if (score > 0 && cloud.run.state === 'ok') {
+        const idx = cloud.board.findIndex(function (e) { return e.isMe; });
+        if (idx >= 0) return '<div class="lb-note good">🏆 Ты в таблице лидеров — <b>' + (idx + 1) + '-е место</b></div>';
+        if (cloud.board.length >= MAX_LEADERS) return '<div class="lb-note">В топ-' + MAX_LEADERS + ' не попал — нужно больше очков!</div>';
+        return '<div class="lb-note">Облачный рейтинг пока пуст — стань первым!</div>';
+      }
+      return '<div class="lb-note">Набери очки, чтобы попасть в таблицу лидеров.</div>';
+    }
+    const idx = G.lastEntryIdx;
+    if (idx >= 0) return '<div class="lb-note good">🏆 Ты в таблице лидеров — <b>' + (idx + 1) + '-е место</b></div>';
+    if (leaderboard.length >= MAX_LEADERS) return '<div class="lb-note">В топ-' + MAX_LEADERS + ' не попал — нужно больше очков!</div>';
+    return '<div class="lb-note">Набери очки, чтобы попасть в таблицу лидеров.</div>';
+  }
+
+  function gameOverStatusHtml() {
+    if (cloud.base === null) return '';
+    const st = cloud.run.state;
+    if (st === 'error') {
+      return '<div class="lb-status warn">⚠️ Не удалось отправить результат: ' +
+        escapeHtml(cloud.run.error || 'облако недоступно') + '. Показана локальная таблица.</div>';
+    }
+    if (st === 'guest') {
+      return '<div class="lb-status">☁️ Играй через Telegram, чтобы попасть в общий рейтинг. Показана локальная таблица.</div>';
+    }
+    if (cloud.status === 'error') {
+      return '<div class="lb-status warn">⚠️ Облачный рейтинг недоступен — показана локальная таблица.</div>';
+    }
+    if (cloud.status === 'loading' || cloud.status === 'idle') {
+      if (st === 'sending') return '';
+      return '<div class="lb-status">☁️ Загружаем общий рейтинг…</div>';
+    }
+    if (st === 'ok') {
+      return '<div class="lb-status ok">☁️ Результат отправлен в облачный рейтинг.</div>';
+    }
+    return '';
+  }
+
+  function scrollNewRowIntoView() {
+    const scroll = overlay.querySelector('.lb-scroll');
+    const row = overlay.querySelector('.lb-row.is-new');
+    if (!scroll || !row) return;
+    const sr = scroll.getBoundingClientRect();
+    const rr = row.getBoundingClientRect();
+    if (rr.bottom > sr.bottom) scroll.scrollTop += rr.bottom - sr.bottom + 6;
+    else if (rr.top < sr.top + 32) scroll.scrollTop -= sr.top + 32 - rr.top;
+  }
+
+  function renderGameOverLeaderboard() {
+    const noteEl = document.getElementById('lbNote');
+    const blockEl = document.getElementById('lbBlock');
+    const statusEl = document.getElementById('lbStatus');
+    if (!noteEl || !blockEl) return;
+    const cloudMode = gameOverUsesCloud();
+    const rows = cloudMode ? cloud.board : leaderboard;
+    noteEl.innerHTML = gameOverNoteHtml(G.lastScore, cloudMode);
+    blockEl.innerHTML = leaderboardTableHtml(rows, cloudMode
+      ? function (e) { return !!e.isMe; }
+      : function (e, i) { return i === G.lastEntryIdx; });
+    if (statusEl) statusEl.innerHTML = gameOverStatusHtml();
+    scrollNewRowIntoView();
+  }
+
   /* ---------- leaderboard ---------- */
   function addLeaderboardEntry(entry) {
     if (!(entry.score > 0)) return -1;
@@ -1318,37 +1698,51 @@
     return leaderboard.indexOf(entry);
   }
 
-  function leaderboardTableHtml(highlightIdx) {
-    if (!leaderboard.length) {
+  function leaderboardTableHtml(rows, isHighlight) {
+    if (!rows || !rows.length) {
       return '<div class="lb-empty">Пока пусто — стань первым лидером!</div>';
     }
-    let rows = '';
-    for (let i = 0; i < leaderboard.length; i++) {
-      const e = leaderboard[i];
+    let html = '';
+    for (let i = 0; i < rows.length; i++) {
+      const e = rows[i];
+      const hot = typeof isHighlight === 'function' && isHighlight(e, i);
       const cls = ['lb-row'];
       if (i < 3) cls.push('top' + (i + 1));
-      if (i === highlightIdx) cls.push('is-new');
-      rows +=
+      if (hot) cls.push('is-new');
+      html +=
         '<tr class="' + cls.join(' ') + '">' +
           '<td class="lb-rank">' + (i + 1) + '</td>' +
-          '<td class="lb-name"' + (i === highlightIdx ? ' id="lbNewName"' : '') + '>' + escapeHtml(e.name) + '</td>' +
+          '<td class="lb-name"' + (hot ? ' id="lbNewName"' : '') + '>' + escapeHtml(e.name) + '</td>' +
           '<td class="lb-score">' + fmt(e.score) + '</td>' +
           '<td class="lb-dist">' + (e.distance == null ? '—' : fmt(e.distance) + ' м') + '</td>' +
         '</tr>';
     }
     return '<div class="lb-scroll"><table class="lb-table">' +
       '<thead><tr><th>#</th><th>Игрок</th><th>Счёт</th><th>Дист.</th></tr></thead>' +
-      '<tbody>' + rows + '</tbody></table></div>';
+      '<tbody>' + html + '</tbody></table></div>';
   }
 
   function showLeaderboardScreen() {
+    const cloudMode = useCloudBoard();
+    const rows = cloudMode ? cloud.board : leaderboard;
+    let subtitle;
+    if (cloudMode) {
+      subtitle = 'Общий рейтинг игроков Telegram. Топ-' + MAX_LEADERS + ' лучших результатов.';
+    } else if (cloud.base === null) {
+      subtitle = 'Топ-' + MAX_LEADERS + ' результатов. Таблица хранится в этом браузере.';
+    } else if (cloud.status === 'loading' || cloud.status === 'idle') {
+      subtitle = 'Загружаем общий рейтинг… Пока показана локальная таблица.';
+    } else {
+      subtitle = 'Облачный рейтинг недоступен — показана локальная таблица этого браузера.';
+    }
     setOverlay(
       '<div class="panel" style="max-width:480px">' +
         '<div class="eyebrow">ЛУЧШИЕ ЗАЕЗДЫ</div>' +
         '<h2 class="over-title">ТАБЛИЦА ЛИДЕРОВ</h2>' +
-        '<p class="lb-sub">Топ-' + MAX_LEADERS + ' результатов. Чем больше очков — тем выше место. ' +
-          'Таблица хранится в этом браузере.</p>' +
-        '<div class="lb-block">' + leaderboardTableHtml(-1) + '</div>' +
+        '<p class="lb-sub">' + subtitle + '</p>' +
+        '<div class="lb-block">' + leaderboardTableHtml(rows, cloudMode
+          ? function (e) { return !!e.isMe; }
+          : null) + '</div>' +
         '<button class="btn ghost" data-action="leadersBack">НАЗАД</button>' +
       '</div>'
     );
@@ -1360,6 +1754,7 @@
     G.mode = 'leaders';
     pauseBtn.hidden = true;
     showLeaderboardScreen();
+    if (cloud.base !== null) refreshCloudLeaderboard();
   }
 
   function closeLeaderboard() {
@@ -1374,20 +1769,15 @@
 
   function showGameOverScreen(score) {
     const idx = G.lastEntryIdx;
-    let lbNote;
-    if (idx >= 0) {
-      lbNote = '<div class="lb-note good">🏆 Ты в таблице лидеров — <b>' + (idx + 1) + '-е место</b></div>';
-    } else if (leaderboard.length >= MAX_LEADERS) {
-      lbNote = '<div class="lb-note">В топ-' + MAX_LEADERS + ' не попал — нужно больше очков!</div>';
-    } else {
-      lbNote = '<div class="lb-note">Набери очки, чтобы попасть в таблицу лидеров.</div>';
-    }
-    const nameField = idx >= 0
+    // В Telegram имя можно менять даже если локальный топ-10 не достигнут:
+    // результат всё равно уйдёт в общий облачный рейтинг.
+    const showNameField = idx >= 0 || (cloud.base !== null && tgContext.id && score > 0);
+    const nameField = showNameField
       ? '<div class="name-field">' +
           '<label for="leaderNameInput">ИМЯ В ТАБЛИЦЕ ЛИДЕРОВ</label>' +
           '<input id="leaderNameInput" class="name-input" type="text" maxlength="14" ' +
             'autocomplete="off" autocapitalize="words" spellcheck="false" enterkeyhint="done" ' +
-            'value="' + escapeHtml(leaderboard[idx].name) + '">' +
+            'value="' + escapeHtml(playerName || DEFAULT_NAME) + '">' +
         '</div>'
       : '';
     setOverlay(
@@ -1403,21 +1793,14 @@
         '</div>' +
         nameField +
         '<div class="lb-head">ТАБЛИЦА ЛИДЕРОВ</div>' +
-        lbNote +
-        '<div class="lb-block">' + leaderboardTableHtml(idx) + '</div>' +
+        '<div id="lbNote"></div>' +
+        '<div class="lb-block" id="lbBlock"></div>' +
+        '<div id="lbStatus" class="lb-status"></div>' +
         '<button class="btn" data-action="restart">ЕЩЁ РАЗ</button>' +
         '<button class="btn ghost" data-action="menu">В МЕНЮ</button>' +
       '</div>'
     );
-    // прокручиваем таблицу к новой строке, если она ниже видимой области
-    const scroll = overlay.querySelector('.lb-scroll');
-    const row = overlay.querySelector('.lb-row.is-new');
-    if (scroll && row) {
-      const sr = scroll.getBoundingClientRect();
-      const rr = row.getBoundingClientRect();
-      if (rr.bottom > sr.bottom) scroll.scrollTop += rr.bottom - sr.bottom + 6;
-      else if (rr.top < sr.top + 32) scroll.scrollTop -= sr.top + 32 - rr.top;
-    }
+    renderGameOverLeaderboard();
   }
 
   /* ---------- hint ---------- */
@@ -1505,6 +1888,7 @@
     hud.classList.add('hidden');
     pauseBtn.hidden = true;
     showGameOverScreen(score);
+    submitScoreToCloud(score, Math.round(G.distance), G.coins);
   }
 
   function toggleMute() {
@@ -1647,15 +2031,33 @@
     overlay.addEventListener('input', function (e) {
       const input = e.target;
       if (!input || input.id !== 'leaderNameInput') return;
-      const entry = leaderboard[G.lastEntryIdx];
-      if (!entry) return;
       const name = normalizeName(input.value) || DEFAULT_NAME;
-      entry.name = name;
+      hasCustomName = true;
       playerName = name;
-      saveLeaderboard();
+      const entry = leaderboard[G.lastEntryIdx];
+      if (entry) {
+        entry.name = name;
+        saveLeaderboard();
+      }
       savePlayerName();
-      const cell = document.getElementById('lbNewName');
-      if (cell) cell.textContent = name;
+      // сразу обновляем имя в облачной таблице, не дожидаясь сервера
+      for (let i = 0; i < cloud.board.length; i++) {
+        if (cloud.board[i].isMe) cloud.board[i].name = name;
+      }
+      if (G.mode === 'over') renderGameOverLeaderboard();
+      // и отправляем новое имя на сервер (с задержкой, чтобы не дёргать его на каждую букву)
+      if (cloud.base !== null && tgContext.id && G.lastScore > 0) {
+        if (cloud.run.state === 'sending') {
+          nameDirty = true;
+        } else {
+          scheduleNameSync({
+            score: G.lastScore,
+            distance: Math.round(G.distance),
+            coins: G.coins,
+            runId: cloud.run.id
+          });
+        }
+      }
     });
 
     document.addEventListener('click', function (e) {

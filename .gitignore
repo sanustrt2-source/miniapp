@@ -1,0 +1,15 @@
+# Секреты (реальные ключи в репозиторий не попадают)
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Логи и временные файлы
+*.log
+.DS_Store
+Thumbs.db
