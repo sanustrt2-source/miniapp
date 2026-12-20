@@ -1284,7 +1284,7 @@
           '<span><kbd>↓</kbd> слайд</span>' +
         '</div>' +
         '<div class="bestrow">Рекорд: <b>' + fmt(G.best) + '</b></div>' +
-        '<div class="hint-mobile">На телефоне — свайпы: ⬅ ➡ полоса, ⬆ прыжок, ⬇ слайд</div>' +
+        '<div class="hint-mobile">Тач или мышь: перетаскивание — ⬅ ➡ полоса, ⬆ прыжок, ⬇ слайд; тап/клик — прыжок</div>' +
       '</div>'
     );
   }
@@ -1442,6 +1442,7 @@
     pauseBtn.hidden = true;
     hideHint();
     showMenuScreen();
+    focusGameField();
   }
 
   function startGame() {
@@ -1460,6 +1461,7 @@
     showHint('← → полоса · ↑ прыжок · ↓ слайд', 3.4);
     sfx.start();
     updateHud();
+    focusGameField();
   }
 
   function pauseGame() {
@@ -1476,6 +1478,7 @@
     hideOverlay();
     pauseBtn.textContent = '⏸';
     clock.getDelta();
+    focusGameField();
   }
 
   function togglePause() {
@@ -1520,6 +1523,22 @@
   }
 
   /* ---------- input ---------- */
+  function focusGameField() {
+    try { canvas.focus({ preventScroll: true }); }
+    catch (e) { try { canvas.focus(); } catch (e2) { /* ignore */ } }
+  }
+
+  function handleSwipe(dx, dy) {
+    if (G.mode === 'paused') { resumeGame(); return; }
+    if (G.mode !== 'playing') return;
+    const ax = Math.abs(dx);
+    const ay = Math.abs(dy);
+    if (Math.max(ax, ay) < 26) { tryJump(); return; }
+    if (ax > ay) changeLane(dx > 0 ? 1 : -1);
+    else if (dy < 0) tryJump();
+    else trySlide();
+  }
+
   function setupInput() {
     const keyMap = {
       ArrowLeft: 'left', KeyA: 'left',
@@ -1527,34 +1546,45 @@
       ArrowUp: 'jump', KeyW: 'jump', Space: 'jump',
       ArrowDown: 'slide', KeyS: 'slide'
     };
+    // запасная карта по e.key: для раскладок и устройств, где e.code пустой/нестандартный
+    const keyFallback = {
+      ArrowLeft: 'left', Left: 'left', a: 'left', A: 'left', ф: 'left', Ф: 'left',
+      ArrowRight: 'right', Right: 'right', d: 'right', D: 'right', в: 'right', В: 'right',
+      ArrowUp: 'jump', Up: 'jump', w: 'jump', W: 'jump', ц: 'jump', Ц: 'jump',
+      ArrowDown: 'slide', Down: 'slide', s: 'slide', S: 'slide', ы: 'slide', Ы: 'slide',
+      ' ': 'jump', Spacebar: 'jump', Space: 'jump'
+    };
+    const resolveAction = (e) => keyMap[e.code] || keyFallback[e.key] || null;
 
     window.addEventListener('keydown', function (e) {
       const target = e.target;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
         // не перехватываем ввод имени в поле таблицы лидеров
-        if (e.code === 'Enter' || e.code === 'Escape') {
+        if (e.code === 'Enter' || e.code === 'NumpadEnter' || e.code === 'Escape' || e.key === 'Escape' || e.key === 'Esc') {
           e.preventDefault();
-          target.blur();
+          focusGameField();
         }
         return;
       }
-      if (e.code === 'Escape' || e.code === 'KeyP') {
+      const isEscape = e.code === 'Escape' || e.key === 'Escape' || e.key === 'Esc';
+      const isPauseKey = e.code === 'KeyP' || e.key === 'p' || e.key === 'P' || e.key === 'з' || e.key === 'З';
+      if (isEscape || isPauseKey) {
         e.preventDefault();
         if (G.mode === 'leaders') {
-          if (e.code === 'Escape') closeLeaderboard();
+          if (isEscape) closeLeaderboard();
           return;
         }
         togglePause();
         return;
       }
-      if (e.code === 'Enter') {
+      if (e.code === 'Enter' || e.code === 'NumpadEnter' || e.key === 'Enter') {
         if (G.mode === 'menu' || G.mode === 'over') {
           e.preventDefault();
           startGame();
         }
         return;
       }
-      const action = keyMap[e.code];
+      const action = resolveAction(e);
       if (!action) return;
       e.preventDefault();
       if (e.repeat) return;
@@ -1565,8 +1595,10 @@
         if (action === 'jump') startGame();
         return;
       }
+      if (G.mode === 'leaders') return;
       if (G.mode === 'paused') {
-        if (action === 'jump') resumeGame();
+        // любая клавиша управления возвращает в игру
+        resumeGame();
         return;
       }
       if (G.mode !== 'playing') return;
@@ -1577,32 +1609,26 @@
       else if (action === 'slide') trySlide();
     });
 
-    let touchStart = null;
-    canvas.addEventListener('touchstart', function (e) {
-      if (e.touches.length !== 1) return;
-      const t = e.touches[0];
-      touchStart = { x: t.clientX, y: t.clientY };
-      e.preventDefault();
-    }, { passive: false });
+    // свайпы/тапы пальцем и перетаскивания мышью — через Pointer Events
+    let pointerStart = null;
+    canvas.addEventListener('pointerdown', function (e) {
+      focusGameField();
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      pointerStart = { id: e.pointerId, x: e.clientX, y: e.clientY };
+      try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+    });
 
-    canvas.addEventListener('touchend', function (e) {
-      if (!touchStart) return;
-      e.preventDefault();
-      const t = e.changedTouches[0];
-      const dx = t.clientX - touchStart.x;
-      const dy = t.clientY - touchStart.y;
-      touchStart = null;
+    canvas.addEventListener('pointerup', function (e) {
+      if (!pointerStart || e.pointerId !== pointerStart.id) return;
+      const dx = e.clientX - pointerStart.x;
+      const dy = e.clientY - pointerStart.y;
+      pointerStart = null;
+      handleSwipe(dx, dy);
+    });
 
-      if (G.mode === 'paused') { resumeGame(); return; }
-      if (G.mode !== 'playing') return;
-
-      const ax = Math.abs(dx);
-      const ay = Math.abs(dy);
-      if (Math.max(ax, ay) < 26) { tryJump(); return; }
-      if (ax > ay) changeLane(dx > 0 ? 1 : -1);
-      else if (dy < 0) tryJump();
-      else trySlide();
-    }, { passive: false });
+    canvas.addEventListener('pointercancel', function (e) {
+      if (pointerStart && e.pointerId === pointerStart.id) pointerStart = null;
+    });
 
     window.addEventListener('resize', function () {
       renderer.setSize(window.innerWidth, window.innerHeight);
@@ -1636,7 +1662,6 @@
       const btn = e.target.closest('[data-action]');
       if (!btn) return;
       const action = btn.dataset.action;
-      if (btn.blur) btn.blur();
       ensureAudio();
       if (action === 'start' || action === 'restart') startGame();
       else if (action === 'menu') goMenu();
@@ -1645,6 +1670,8 @@
       else if (action === 'mute') toggleMute();
       else if (action === 'leaders') openLeaderboard();
       else if (action === 'leadersBack') closeLeaderboard();
+      // возвращаем фокус на игровое поле, чтобы клавиши не «застревали» на кнопках
+      focusGameField();
     });
   }
 

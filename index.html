@@ -18,7 +18,10 @@
     font-family: "Segoe UI", "Inter", system-ui, -apple-system, sans-serif;
     -webkit-user-select: none; user-select: none;
   }
-  #game { position: fixed; inset: 0; display: block; width: 100%; height: 100%; touch-action: none; }
+  #game {
+    position: fixed; inset: 0; display: block; width: 100%; height: 100%;
+    touch-action: none; outline: none; -webkit-tap-highlight-color: transparent;
+  }
 
   #vignette {
     position: fixed; inset: 0; pointer-events: none; z-index: 2;
@@ -273,7 +276,7 @@
 </style>
 </head>
 <body>
-<canvas id="game"></canvas>
+<canvas id="game" tabindex="0" aria-label="Игровое поле"></canvas>
 <div id="vignette"></div>
 
 <div class="topbar">
